@@ -2,6 +2,8 @@
 import logging
 import threading
 import time
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 
 import httpx
@@ -147,17 +149,31 @@ def unavailable_ids(check_in: date, check_out: date) -> set[int]:
     return {r["listing_id"] for r in booked + blocked}
 
 
+_pool = ThreadPoolExecutor(12)
+_histories: OrderedDict[str, tuple[float, History]] = OrderedDict()
+
+
 def history(user_id: str) -> History:
-    """What we know about this guest: bookings, saved homes and stated preferences."""
+    """What we know about this guest: bookings, saved homes and stated preferences. Kept for a minute."""
+    known = _histories.get(user_id)
+    if known and time.monotonic() - known[0] < 60:
+        return known[1]
     mine = {"user_id": f"eq.{user_id}"}
-    booked = _select("bookings", {**mine, "select": "listing_id", "status_id": f"neq.{CANCELLED}", "order": "booking_id"})
-    saved = _select("wishlists", {**mine, "select": "listing_id", "order": "created_at"})
-    prefs = _select("guest_preferences", {
-        **mine, "select": "preferred_property_type,preferred_amenities", "order": "user_id"}, schema="public")
+    booked, saved, prefs = (q.result() for q in [
+        _pool.submit(_select, "bookings", {**mine, "select": "listing_id", "status_id": f"neq.{CANCELLED}", "order": "booking_id"}),
+        _pool.submit(_select, "wishlists", {**mine, "select": "listing_id", "order": "created_at"}),
+        _pool.submit(_select, "guest_preferences", {
+            **mine, "select": "preferred_property_type,preferred_amenities", "order": "user_id"}, "public"),
+    ])
     pref = prefs[0] if prefs else {}
-    return History(
+    result = History(
         booked=[r["listing_id"] for r in booked],
         saved=[r["listing_id"] for r in saved],
         property_type=pref.get("preferred_property_type"),
         amenities=frozenset(pref.get("preferred_amenities") or []),
     )
+    with _lock:
+        _histories[user_id] = (time.monotonic(), result)
+        if len(_histories) > 10_000:
+            _histories.popitem(last=False)
+    return result

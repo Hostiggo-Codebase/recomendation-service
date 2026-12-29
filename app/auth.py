@@ -22,6 +22,29 @@ def _rate_limited(ip: str) -> bool:
     return _hits[ip] > settings.anonymous_requests_per_minute
 
 
+def _ip(request: Request) -> str:
+    # Railway's proxy sets X-Real-IP; a client can't override it.
+    return request.headers.get("x-real-ip") or (request.client.host if request.client else "unknown")
+
+
+def _is_service(token: str) -> bool:
+    return bool(token) and hmac.compare_digest(token.encode(), settings.recommendation_service_token.encode())
+
+
+def _bearer(request: Request) -> str:
+    header = request.headers.get("authorization", "")
+    return header[7:].strip() if header[:7].lower() == "bearer " else ""
+
+
+def viewer_key(request: Request, user: str | None) -> str:
+    """Who the refresh limit counts against. The website names its signed-out visitors in X-Visitor."""
+    if user:
+        return f"user:{user}"
+    if _is_service(_bearer(request)):
+        return f"web:{request.headers.get('x-visitor', '')[:64]}"
+    return f"ip:{_ip(request)}"
+
+
 def current_user(
     request: Request,
     user_id: UUID | None = Query(None, description="Only honoured with the service token"),
@@ -34,14 +57,12 @@ def current_user(
     - No header: anonymous. Gets general results only (listings are public anyway).
     """
     header = request.headers.get("authorization", "")
-    token = header[7:].strip() if header[:7].lower() == "bearer " else ""
+    token = _bearer(request)
 
-    if token and hmac.compare_digest(token.encode(), settings.recommendation_service_token.encode()):
+    if _is_service(token):
         return str(user_id) if user_id else None
 
-    # Railway's proxy sets X-Real-IP; a client can't override it.
-    ip = request.headers.get("x-real-ip") or (request.client.host if request.client else "unknown")
-    if _rate_limited(ip):
+    if _rate_limited(_ip(request)):
         raise HTTPException(429, "Too many requests", headers={"Retry-After": "60"})
     if not header:
         return None

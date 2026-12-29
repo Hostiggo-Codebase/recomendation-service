@@ -10,6 +10,7 @@ It is rule-based on purpose. With ~50 live homes and a handful of bookings there
 is nothing to train a model on yet; revisit once there are thousands of bookings.
 """
 import math
+import random
 from dataclasses import dataclass, field
 
 AMENITY_WEIGHT, TYPE_WEIGHT = 0.6, 0.4          # layer 2, stated preferences
@@ -210,6 +211,91 @@ def recommend(
 
     results.sort(key=lambda r: (-r.score, r.distance_km if r.distance_km is not None else 0, r.listing.id))
     return spread_areas(results, limit)
+
+
+@dataclass(frozen=True)
+class Row:
+    kind: str  # for_you | near_you | popular | top_rated | city | all
+    title: str
+    listings: list[Listing]
+    city: str | None = None
+    state: str | None = None
+
+
+ROW_SIZE, MIN_ROW = 8, 2
+
+
+def _pick(pool: list[Listing], score, shuffle: bool, spread: bool = True) -> list[Listing]:
+    """
+    One row: the best of `pool`. A refresh picks from the best 2 rows' worth, so
+    the homes change but a weak one never gets in.
+    """
+    best = sorted(pool, key=lambda x: (-score(x), x.id))
+    if spread:
+        best = [r.listing for r in spread_areas([Result(x, 0, "") for x in best], len(best))]
+    best = best[:2 * ROW_SIZE]
+    if shuffle:
+        # Better homes get better odds: weights fall from 1 to about 0.35 down the list.
+        drawn = [(random.random() ** math.exp(i / len(best)), i) for i in range(len(best))]
+        best = [best[i] for _, i in sorted(drawn, reverse=True)]
+    return best[:ROW_SIZE]
+
+
+def home_rows(
+    catalog: dict[int, Listing],
+    pool: list[Listing],
+    history: History,
+    user_id: str | None = None,
+    near: tuple[float, float] | None = None,
+    shuffle: bool = False,
+) -> list[Row]:
+    """Every row of the home screen. A home appears in one row only."""
+    pool = [x for x in pool if not (user_id and x.host_user_id == user_id)]
+    top_popularity = max((x.popularity for x in pool), default=0)
+    used: set[int] = set()
+
+    def quality(x: Listing) -> float:
+        return quality_score(x, top_popularity, False)
+
+    def row(kind: str, title: str, homes: list[Listing], score=quality, minimum: int = MIN_ROW, **place) -> Row | None:
+        picked = _pick([x for x in homes if x.id not in used], score, shuffle, spread=kind not in ("near_you", "city"))
+        if len(picked) < minimum:
+            return None
+        used.update(x.id for x in picked)
+        return Row(kind, title, picked, **place)
+
+    personal = {r.listing.id: r.score for r in recommend(catalog, pool, history, len(pool), user_id)
+                if r.reason in ("similar_to_your_stays", "matches_your_preferences")} if pool else {}
+    for_you = row("for_you", "Recommended for you", [x for x in pool if x.id in personal], lambda x: personal[x.id])
+
+    near_you = None
+    if near:
+        km = {x.id: distance_km(*near, x.latitude, x.longitude) for x in pool}
+        near_you = row("near_you", "Homestays near you", [x for x in pool if km[x.id] is not None and km[x.id] <= NEARBY_KM],
+                       lambda x: math.exp(-km[x.id] / 25) + quality(x))
+
+    # Filled before "popular": few homes have reviews, and popular has plenty to choose from.
+    top_rated = row("top_rated", "Top rated homestays",
+                    [x for x in pool if x.rating is not None and x.rating >= MIN_RATING],
+                    lambda x: (x.rating * x.review_count + 4.0 * MIN_REVIEWS) / (x.review_count + MIN_REVIEWS))
+    popular = row("popular", "Popular stays", pool, lambda x: math.log1p(x.popularity) + quality(x))
+
+    cities: dict[tuple[str, str | None], list[Listing]] = {}
+    for x in pool:
+        if x.district and x.id not in used:
+            cities.setdefault((x.district, x.state), []).append(x)
+    # Three homes make a row worth opening. Bigger cities come up more often.
+    ranked = sorted((c for c in cities if len(cities[c]) >= 3),
+                    key=lambda c: (-(random.random() if shuffle else 1) * len(cities[c]), c[0]))
+    city_rows = [row("city", f"Popular in {district}", cities[(district, state)], city=district, state=state)
+                 for district, state in ranked[:2]]
+
+    rows = [r for r in (for_you, near_you, popular, top_rated, *city_rows) if r]
+    # A tiny category (one cottage) fills no row above, but must still show.
+    rest = [x for x in pool if x.id not in used]
+    if not rows and rest:
+        rows.append(row("all", "Stays to explore", rest, minimum=1))
+    return rows
 
 
 def similar(target: Listing, candidates: list[Listing], limit: int) -> list[Result]:

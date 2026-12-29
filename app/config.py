@@ -15,6 +15,9 @@ class Settings(BaseSettings):
     db_schema: str = "hostiggo_testing_schema"
     catalog_ttl_seconds: int = 300
     anonymous_requests_per_minute: int = 120
+    # New picks per viewer per window; after that they get their last picks again.
+    fresh_limit: int = 20
+    fresh_window_seconds: int = 600
 
 
 settings = Settings()

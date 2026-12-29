@@ -1,6 +1,6 @@
 from dataclasses import replace
 
-from app.engine import History, Listing, bookable, recommend, similar, similarity
+from app.engine import History, Listing, bookable, home_rows, recommend, similar, similarity
 
 BHOPAL, DELHI = (23.26, 77.41), (28.61, 77.21)
 
@@ -73,3 +73,39 @@ def test_similar_excludes_itself_and_survives_missing_coordinates():
     homes = [target, home(2, DELHI, district="Delhi"), home(3, district="Bhopal")]
     assert [r.listing.id for r in similar(target, homes, 5)] == [3, 2]
     assert similar(replace(target, id=9), [], 5) == []
+
+
+def rows(homes, history=History(), **kw):
+    return {r.kind if r.kind != "city" else r.city: [x.id for x in r.listings]
+            for r in home_rows({h.id: h for h in homes}, homes, history, **kw)}
+
+
+def test_home_rows_each_have_their_own_logic():
+    homes = ([home(i, popularity=20 - i) for i in range(1, 9)]
+             + [home(i, rating=4.9, review_count=4) for i in (20, 21)] + [home(22, rating=2.0, review_count=4)]
+             + [home(i, DELHI, district="Delhi", state="Delhi") for i in range(30, 34)])
+    got = rows(homes)
+    assert got["popular"] == list(range(1, 9))
+    assert got["top_rated"] == [20, 21]
+    assert sorted(got["Delhi"]) == [30, 31, 32, 33]
+    assert "for_you" not in got and "near_you" not in got
+    assert sorted(rows(homes, near=DELHI)["near_you"]) == [30, 31, 32, 33]
+    assert 1 not in rows(homes, History(saved=[1]))["for_you"]
+
+
+def test_home_rows_never_repeat_a_home_or_show_your_own():
+    homes = [home(i, popularity=i, rating=4.5, review_count=3, district="Bhopal", host_user_id="me" if i == 5 else None) for i in range(40)]
+    for _ in range(20):
+        ids = [i for r in rows(homes, History(saved=[3]), near=BHOPAL, user_id="me", shuffle=True).values() for i in r]
+        assert len(ids) == len(set(ids)) and 5 not in ids
+
+
+def test_refresh_changes_the_row_but_never_lets_weak_homes_in():
+    homes = [home(i, popularity=100 - i) for i in range(50)]
+    seen = [tuple(rows(homes, shuffle=True)["popular"]) for _ in range(10)]
+    assert len(set(seen)) > 5 and max(i for row in seen for i in row) < 16
+
+
+def test_tiny_and_empty_categories():
+    assert rows([home(1)]) == {"all": [1]}
+    assert rows([]) == {}
